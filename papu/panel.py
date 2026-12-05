@@ -38,18 +38,6 @@ def _make_puzzles(m, forecasts, now_ms: int) -> dict:
     }
 
 
-def _self_correction(memory) -> str | None:
-    for call in memory.calls(limit=20):
-        outcome = call.get("outcome") or {}
-        if call.get("status") == "GRADED_MISSED" and not outcome.get("invalidation_held", True):
-            mode = str(call.get("horizon_mode") or "prior").replace("_", " ").lower()
-            level = outcome.get("invalidation_level")
-            level_text = f"${float(level):,.2f}" if level is not None else "the hard invalidation"
-            lesson = str(outcome.get("lesson") or "the prior read was invalidated.")
-            return f"The prior {mode} read failed at {level_text}. {lesson}"
-    return None
-
-
 def _submit_dropzone(memory, now_ms: int, youtube_url: str, audio_file) -> None:
     from papu.analyst_brain import gemini_api_key
 
@@ -90,7 +78,7 @@ def _submit_dropzone(memory, now_ms: int, youtube_url: str, audio_file) -> None:
 
 
 def render_papu_screen(m, now_ms: int) -> None:
-    st.subheader("Papu's Active Market Script — Weekly + 1–2 Day Swing + Intraday Path")
+    st.subheader("Papu's 24-Hour Market Behavior Outlook")
     try:
         memory = _papu_memory(os.environ.get("PAPU_MEMORY_PATH", ""))
     except Exception as exc:
@@ -106,7 +94,7 @@ def render_papu_screen(m, now_ms: int) -> None:
             forecasts = quant["forecasts"]
             puzzles = _make_puzzles(m, forecasts, now_ms)
             scripts = build_scripts(now_ms, forecasts, puzzles)
-            st.text(active_market_narrative(scripts, _self_correction(memory)))
+            st.text(active_market_narrative(scripts, spot_price=m.spot.last))
         except Exception as exc:
             st.error(f"Papu's market path is unavailable ({type(exc).__name__}): {exc}")
     else:

@@ -2726,7 +2726,8 @@ def qf_drift_attribution_html(sim: dict) -> str:
         return card_html("Directional Drift", "<p class='muted'>Simulation unavailable.</p>")
     attribution = sim.get("factor_attribution") or {}
     net = float(attribution.get("net_score", sim.get("net_drift", 0.0)))
-    regime = str(attribution.get("regime") or sim.get("directional_regime") or "neutral").upper()
+    regime = str(sim.get("directional_regime") or attribution.get("regime")
+                 or "neutral").upper()
     tone = "up" if regime == "BULLISH" else "down" if regime == "BEARISH" else "neutral"
     factors = attribution.get("factors") or {}
     rows = ""
@@ -2892,6 +2893,19 @@ def qf_horizon_audit_html(audit: dict) -> str:
     body += audit_history()
     return card_html("Horizon Self-Audit & Mistake Review", body,
                      "warn" if audit.get("mistake") else "neutral")
+
+
+def qf_auto_recovery_notice_html() -> str:
+    """Explain that a double-invalidated plan was retained and automatically replaced."""
+    message = (
+        "Both Scenario A and Scenario B invalidated — logging post-mortem to audit memory "
+        "and auto-recalibrating."
+    )
+    return card_html(
+        "Automatic plan recovery",
+        f"<p role='status'>{html.escape(message)}</p>",
+        "warn",
+    )
 
 
 def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:

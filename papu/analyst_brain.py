@@ -41,49 +41,44 @@ def _hard_invalidation(forecast: dict, bias: str) -> float | None:
 
 def _structure_summary(puzzle: dict) -> str:
     pieces = {piece.get("key"): piece for piece in puzzle.get("pieces", [])}
+    selected = puzzle.get("selected_confluences") or [
+        piece for piece in pieces.values() if piece.get("alignment") == "aligned"
+    ]
     details = []
-    options = (pieces.get("dealer_walls_gamma") or {}).get("evidence") or {}
-    walls = []
-    for label, key in (("call", "call_wall"), ("put", "put_wall")):
-        if options.get(key) is not None:
-            walls.append(f"{label} wall {_money(options[key])}")
-    if walls:
-        details.append("dealer " + " / ".join(walls))
-
-    liquidation = (pieces.get("liquidation_magnets") or {}).get("evidence") or {}
-    pools = []
-    for label, key in (("long", "long_clusters"), ("short", "short_clusters")):
-        clusters = liquidation.get(key) or []
-        if clusters and clusters[0].get("price") is not None:
-            pools.append(f"{label} pool {_money(clusters[0]['price'])}")
-    if pools:
-        details.append("liquidation " + " / ".join(pools))
-
-    flow = (pieces.get("order_flow_leverage") or {}).get("evidence") or {}
-    flow_parts = []
-    if flow.get("delta_trend") and flow["delta_trend"] != "unavailable":
-        flow_parts.append(f"taker flow {flow['delta_trend']}")
-    if flow.get("funding_rate") is not None:
-        flow_parts.append(f"funding {float(flow['funding_rate']):+.4%}")
-    if flow.get("oi_change_24h_pct") is not None:
-        flow_parts.append(f"OI {float(flow['oi_change_24h_pct']):+.2f}%")
-    if flow_parts:
-        details.append(", ".join(flow_parts))
-
-    macro = (pieces.get("macro_session") or {}).get("evidence") or {}
-    event_regime = macro.get("event_regime") or {}
-    macro_label = (event_regime.get("regime") or event_regime.get("state")
-                   or event_regime.get("phase"))
-    events = [str(event.get("title")) for event in macro.get("upcoming_fomc_cpi", [])
-              if event.get("title")]
-    weekend = macro.get("weekend") or {}
-    if events:
-        details.append("macro window " + ", ".join(events[:2]))
-    elif macro_label:
-        details.append(f"macro regime {macro_label}")
-    if weekend.get("weekend") or weekend.get("phase") == "starting":
-        details.append("thin weekend liquidity")
-    return "Structural read: " + "; ".join(details) + "." if details else ""
+    for piece in selected[:3]:
+        evidence = piece.get("evidence") or {}
+        if piece.get("key") == "dealer_walls_gamma":
+            walls = list(dict.fromkeys(
+                float(wall) for wall in (evidence.get("call_wall"), evidence.get("put_wall"))
+                if wall is not None
+            ))
+            levels = " and ".join(_money(wall) for wall in walls)
+            if levels:
+                details.append(f"options dealer levels near {levels}")
+        elif piece.get("key") == "liquidation_magnets":
+            bullish = str(puzzle.get("bias") or "").upper() == "BULLISH"
+            cluster_key = "short_clusters" if bullish else "long_clusters"
+            clusters = evidence.get(cluster_key) or []
+            if clusters:
+                side = "above" if bullish else "below"
+                details.append(
+                    f"{'short' if bullish else 'long'} liquidations cluster {side} near "
+                    f"{_money(clusters[0].get('price'))}"
+                )
+        elif piece.get("key") == "order_flow_leverage":
+            trend = evidence.get("delta_trend")
+            trend_text = {
+                "buying": "buyers are active",
+                "selling": "sellers are active",
+                "balanced": "order flow is balanced",
+                "buying_fading": "buying pressure is easing",
+                "selling_fading": "selling pressure is easing",
+            }.get(trend)
+            if trend_text:
+                details.append(trend_text)
+        elif piece.get("key") == "macro_session":
+            details.append("the macro and session regime is confirming")
+    return "; ".join(details) + "." if details else ""
 
 
 def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict | None:
@@ -116,25 +111,21 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
     if not second.get("time_pkt") and pkt_labels.get("scenario_a_second"):
         second = {**second, "time_pkt": pkt_labels["scenario_a_second"]}
 
-    if puzzle.get("matched_playbook") == "HIGH_VELOCITY_SIGMA_BREAKOUT":
-        trap_action = "do not fade a clean hold beyond the wall"
-    else:
-        trap_action = "wait for the sweep to be rejected before committing"
-    trap = (f"Phase 1 — Trap / sweep window: expect a test of {first.get('name', 'the first target')} "
-            f"at {_money(first['price'])} ({_time(first)}); {trap_action}.")
+    trap_action = "a clean hold beyond the level keeps the move open"
+    trap = (f"The next test lands near {_money(first['price'])} around {_time(first)}; "
+            f"{trap_action}.")
     rows = forecast.get("step_breakdown") or []
     expected_direction = "Bullish" if bias == "BULLISH" else "Bearish"
     confirmation = next((row for row in rows
                          if str(row.get("direction") or "").lower() == expected_direction.lower()
                          and row.get("close") is not None), None)
     if confirmation:
-        trigger = (f"Phase 2 — Momentum shift & confirmation: {confirmation.get('step', 'projected step')} "
-                   f"confirms on a {expected_direction.lower()} close at {_money(confirmation['close'])}.")
+        trigger = (f"Momentum shifts {expected_direction.lower()} at {_money(confirmation['close'])}; "
+                   f"{confirmation.get('step', 'the projected step')} is the key confirmation.")
     else:
-        trigger = (f"Phase 2 — Momentum shift & confirmation: require price to hold the "
+        trigger = (f"The momentum handoff comes when price holds the "
                    f"{expected_direction.lower()} side of {_money(first['price'])}.")
-    landing = (f"Phase 3 — Landing zone & stabilization: target {second.get('name', 'the next QF level')} "
-               f"at {_money(second['price'])} ({_time(second)}); stabilize there before extending.")
+    landing = (f"The landing zone is {_money(second['price'])} around {_time(second)}.")
 
     opposing = [piece for piece in puzzle.get("pieces", [])
                 if piece.get("alignment") == "conflicting"]
@@ -147,14 +138,24 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
                          f"({trigger_label}); until then the desk remains {bias.lower()}.")
 
     volatility = (forecast.get("volatility_tier") or
-                  (forecast.get("raw") or {}).get("volatility_tier") or "unavailable")
+                  (forecast.get("raw") or {}).get("volatility_tier") or "moderate")
     velocity = forecast.get("velocity_ratio")
-    velocity_text = f"{float(velocity):.2f}x" if velocity is not None else "unavailable"
+    velocity_text = f"{float(velocity):.2f}x" if velocity is not None else "steady"
     archetype = puzzle.get("matched_playbook") or "QF_PATH_WITH_STRUCTURAL_CONFIRMATION"
-    summary = (f"{mode.title()} desk: commit {bias.lower()} from {_money(forecast.get('origin') or 0)}. "
-               f"Volatility outlook: {volatility}; realized velocity {velocity_text}. "
-               f"Bounds {_money(upper)} high / {_money(lower)} low. "
-               f"Hard invalidation {_money(invalidation)}.")
+    summary = (
+        f"Over the next 24 hours, the market remains {bias.lower()} with {_money(lower)} as "
+        f"the low and {_money(upper)} as the high. The primary momentum handoff is "
+        f"{_money(first['price'])} around {_time(first)}, and {_money(second['price'])} "
+        f"around {_time(second)} is the landing zone. Volatility is {str(volatility).lower()} "
+        f"with {velocity_text} realized velocity. The read is invalid below {_money(invalidation)} "
+        f"for the bullish case." if bias == "BULLISH" else
+        f"Over the next 24 hours, the market remains bearish with {_money(upper)} as "
+        f"the high and {_money(lower)} as the low. The primary momentum handoff is "
+        f"{_money(first['price'])} around {_time(first)}, and {_money(second['price'])} "
+        f"around {_time(second)} is the landing zone. Volatility is {str(volatility).lower()} "
+        f"with {velocity_text} realized velocity. The read is invalid above {_money(invalidation)} "
+        f"for the bearish case."
+    )
     structure_summary = _structure_summary(puzzle)
     window_open_ms = int((forecast.get("raw") or {}).get("window_open_ms") or now_ms)
     duration_ms = {
@@ -188,6 +189,9 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
             "scenario_b_plan": forecast.get("scenario_b_plan"),
             "velocity_ratio": velocity,
             "active_sigma_band": forecast.get("active_sigma_band"),
+            "live_spot": forecast.get("live_spot"),
+            "momentum_12h_pct": forecast.get("momentum_12h_pct"),
+            "realized_range_24h_pct": forecast.get("realized_range_24h_pct"),
             "step_breakdown": forecast.get("step_breakdown") or [],
             "garch": forecast.get("garch"),
             "rv_ann": forecast.get("rv_ann"),
@@ -212,44 +216,188 @@ def build_scripts(now_ms: int, forecasts: dict, puzzles: dict) -> list[dict]:
     return scripts
 
 
-def active_market_narrative(scripts: list[dict], self_correction: str | None = None) -> str:
-    """Join the available horizons into one plain, single-sided market path."""
-    by_mode = {script["horizon_mode"]: script for script in scripts}
-    anchor_mode = next((mode for mode in ("WEEKLY_1W", "SWING_1_2D", "INTRADAY")
-                        if mode in by_mode), None)
-    if anchor_mode is None:
-        return "No directional Quant Forecast path is available; Papu will not invent levels."
-    anchor = by_mode[anchor_mode]
-    anchor_bias = str(anchor["primary_bias"]).lower()
-    anchor_heading = {"WEEKLY_1W": "weekly", "SWING_1_2D": "1–2 day",
-                      "INTRADAY": "intraday"}[anchor_mode]
-    stance = f"Desk stance: {anchor_bias} on the {anchor_heading} path."
-    if anchor.get("invalidation_level") is not None:
-        stance += f" Thesis invalidation: {_money(anchor['invalidation_level'])}."
-    sections = []
-    for mode, heading in (("WEEKLY_1W", "Weekly path"),
-                          ("SWING_1_2D", "1–2 day swing"),
-                          ("INTRADAY", "Intraday path")):
-        script = by_mode.get(mode)
-        if script is None:
+def _level_line(label: str, levels: list[tuple[str, float | None]]) -> str:
+    grouped: dict[float, list[str]] = {}
+    for description, value in levels:
+        if value is None:
             continue
-        if str(script["primary_bias"]).lower() == anchor_bias:
-            path_summary = script["script_summary"]
-        else:
-            path_summary = (
-                f"The {str(script['primary_bias']).lower()} {heading} projection is a "
-                f"countertrend sweep/pullback inside the {anchor_bias} {anchor_heading} thesis, "
-                "not a trend reversal."
-            )
-        sections.append(
-            f"{heading}: {path_summary} {script['phase_1_trap']} "
-            f"{script['phase_2_trigger']} {script['phase_3_landing']} "
-            f"{script.get('structure_summary', '')}"
+        price = float(value)
+        grouped.setdefault(round(price, 2), []).append(description)
+    if not grouped:
+        return f"{label} unavailable"
+    values = [
+        f"{' / '.join(descriptions)} {_money(price)}"
+        for price, descriptions in grouped.items()
+    ]
+    return f"{label} " + "; ".join(values)
+
+
+def _selected_clusters(puzzle: dict, key: str) -> list[dict]:
+    for piece in puzzle.get("pieces") or []:
+        if piece.get("key") == "liquidation_magnets":
+            return (piece.get("evidence") or {}).get(key) or []
+    return []
+
+
+def active_market_narrative(
+        scripts: list[dict], spot_price: float | None = None) -> str:
+    """Render a concise live-spot and Quant Forecast partner update."""
+    by_mode = {script["horizon_mode"]: script for script in scripts}
+    anchor = by_mode.get("SWING_1_2D") or by_mode.get("INTRADAY") or by_mode.get("WEEKLY_1W")
+    if anchor is None:
+        return (
+            "Market Update:\n"
+            "BTC live pricing and a confirmed directional Quant Forecast path are unavailable.\n"
+            "Today's volatility cannot be compared with a forecast range until that path is available.\n"
+            "The next 12–24 hours and tomorrow's recovery or continuation window remain unconfirmed.\n"
+            "No aligned secondary confluence is available to add to the live read.\n\n"
+            "Upside: unavailable\n"
+            "Downside: unavailable"
         )
-    narrative = stance + " " + " ".join(sections)
-    if self_correction:
-        narrative += f"\n\nSelf-correction: {self_correction}"
-    return narrative
+
+    confluence = anchor.get("confluence") or {}
+    puzzle = confluence.get("puzzle") or {}
+    bias = str(anchor.get("primary_bias") or "NEUTRAL").upper()
+    bullish = bias == "BULLISH"
+    direction = "bullish" if bullish else "bearish"
+    if spot_price is None:
+        spot_price = confluence.get("live_spot")
+    try:
+        live_spot = float(spot_price) if spot_price is not None else None
+    except (TypeError, ValueError):
+        live_spot = None
+
+    reference = confluence.get("origin")
+    try:
+        reference = float(reference) if reference is not None else None
+    except (TypeError, ValueError):
+        reference = None
+    momentum = confluence.get("momentum_12h_pct")
+    try:
+        momentum = float(momentum) if momentum is not None else None
+    except (TypeError, ValueError):
+        momentum = None
+
+    if live_spot is None:
+        first_sentence = (
+            f"BTC's live price is unavailable, so current momentum cannot be anchored "
+            f"against the {direction} Quant Forecast path."
+        )
+    else:
+        if momentum is not None and momentum > 0.1:
+            price_behavior = "buyers have lifted price"
+        elif momentum is not None and momentum < -0.1:
+            price_behavior = "sellers have pressed price"
+        else:
+            price_behavior = "price has held steady"
+        if reference is None:
+            first_sentence = (
+                f"BTC is trading at {_money(live_spot)}, and {price_behavior} over the "
+                f"past 12 hours."
+            )
+        else:
+            location = "above" if live_spot >= reference else "below"
+            first_sentence = (
+                f"BTC is trading at {_money(live_spot)}; {price_behavior} over the past "
+                f"12 hours, with price {location} Quant Forecast's {_money(reference)} "
+                f"reference."
+            )
+
+    upper = anchor.get("upper_bound")
+    lower = anchor.get("lower_bound")
+    projected_close = confluence.get("projected_close")
+    if isinstance(projected_close, dict):
+        projected_close = projected_close.get("price")
+    try:
+        upper = float(upper) if upper is not None else None
+        lower = float(lower) if lower is not None else None
+        projected_close = float(projected_close) if projected_close is not None else None
+    except (TypeError, ValueError):
+        projected_close = None
+
+    realized_range = confluence.get("realized_range_24h_pct")
+    try:
+        realized_range = float(realized_range) if realized_range is not None else None
+    except (TypeError, ValueError):
+        realized_range = None
+    forecast_range = (
+        (upper - lower) / reference * 100.0
+        if upper is not None and lower is not None and reference not in (None, 0)
+        else None
+    )
+    if realized_range is not None and forecast_range is not None and forecast_range > 0:
+        ratio = realized_range / forecast_range
+        volatility_alignment = (
+            "running wider than" if ratio > 1.25 else
+            "running quieter than" if ratio < 0.75 else
+            "tracking within"
+        )
+        volatility_sentence = (
+            f"Today's realized volatility is {volatility_alignment} the Quant Forecast "
+            f"range, keeping the {direction} path in focus."
+        )
+    else:
+        tier = str(anchor.get("regime") or "moderate").replace("_", " ").lower()
+        volatility_sentence = (
+            f"Today's volatility read is unavailable for direct comparison; Quant Forecast "
+            f"sets a {tier} range for the {direction} path."
+        )
+
+    target = upper if bullish else lower
+    target_text = _money(target) if target is not None else "the forecast boundary"
+    close_text = _money(projected_close) if projected_close is not None else target_text
+    path_text = "recovery" if bullish else "downside continuation"
+    tomorrow_text = "continuation" if bullish else "recovery"
+    path_sentence = (
+        f"Over the next 12–24 hours, Quant Forecast favors {path_text} toward {target_text}, "
+        f"with tomorrow's {tomorrow_text} window centered near {close_text}."
+    )
+
+    structure = _structure_summary(puzzle).rstrip(".")
+    confluence_sentence = (
+        f"The strongest aligned signals are {structure}."
+        if structure else
+        "Quant Forecast is the primary guide, with no secondary confluence confirmed yet."
+    )
+    market_update = "\n".join((
+        "Market Update:",
+        first_sentence,
+        volatility_sentence,
+        path_sentence,
+        confluence_sentence,
+    ))
+
+    pieces = {piece.get("key"): piece for piece in puzzle.get("pieces") or []}
+    walls = (pieces.get("dealer_walls_gamma") or {}).get("evidence") or {}
+    call_wall, put_wall = walls.get("call_wall"), walls.get("put_wall")
+    invalidation = anchor.get("invalidation_level")
+    upside_levels = [
+        ("Quant Forecast resistance", upper),
+        ("options call wall", call_wall),
+    ]
+    downside_levels = [
+        ("Quant Forecast target and support", lower),
+        ("options put wall", put_wall),
+    ]
+    short_clusters = _selected_clusters(puzzle, "short_clusters")
+    long_clusters = _selected_clusters(puzzle, "long_clusters")
+    if short_clusters and short_clusters[0].get("price") is not None:
+        upside_levels.append(("short-liquidation pool", short_clusters[0]["price"]))
+    if long_clusters and long_clusters[0].get("price") is not None:
+        downside_levels.append(("long-liquidation pool", long_clusters[0]["price"]))
+    if invalidation is not None:
+        (downside_levels if bullish else upside_levels).append(
+            (f"{direction} invalidation", float(invalidation)))
+    if bullish and projected_close is not None:
+        upside_levels.append(("projected recovery", projected_close))
+    elif not bullish and projected_close is not None:
+        downside_levels.append(("projected close", projected_close))
+
+    return (
+        market_update + "\n\n"
+        + _level_line("Upside:", upside_levels) + "\n"
+        + _level_line("Downside:", downside_levels)
+    )
 
 
 def gemini_api_key() -> str | None:
@@ -288,13 +436,27 @@ def polish_summary(script: dict, api_key: str | None = None) -> tuple[dict, str 
     except ImportError:
         return script, "Gemini phrasing skipped: optional google-genai package is not installed."
 
-    price_tokens = re.findall(r"\$[\d,]+(?:\.\d+)?", script["script_summary"])
+    required_tokens = re.findall(r"\$[\d,]+(?:\.\d+)?", script["script_summary"])
+    required_tokens += [
+        _money(script["upper_bound"]), _money(script["lower_bound"]),
+        _money(script["invalidation_level"]),
+    ]
+    required_tokens = sorted(set(required_tokens))
     prompt = (
-        "Rewrite the following deterministic desk summary as one crisp, single-sided trader sentence. "
-        "Preserve the exact bias and include every price token verbatim. Do not add a forecast, price, "
-        "invalidation, condition, or hedge. Return only the rewritten sentence.\n\n"
-        f"Required exact price tokens: {', '.join(price_tokens)}\n"
-        f"Summary: {script['script_summary']}"
+        "Write a senior prop-desk partner read for the next 24 hours. "
+        "Use one cohesive, authoritative human narrative. "
+        "Never use headers, bullets, snake_case tokens, robotic phase labels, raw metric dumps, "
+        "trade orders, or hedging language. "
+        "Explain where liquidity is swept or tested, the exact PKT momentum-shift windows, "
+        "the exact high and low landing levels, volatility, and the exact invalidation level. "
+        "Woven naturally, use only 2 to 3 aligned confluences and never dump more. "
+        "Do not add or change any price level. Lock every exact Quant Forecast level verbatim. "
+        f"Required exact price tokens: {', '.join(required_tokens)}\n\n"
+        f"Deterministic source: {script['script_summary']}\n"
+        f"Sweep and test: {script.get('phase_1_trap', '')}\n"
+        f"Momentum shift: {script.get('phase_2_trigger', '')}\n"
+        f"Landing zone: {script.get('phase_3_landing', '')}\n"
+        f"Aligned confluence: {script.get('structure_summary', '')}"
     )
     try:
         client = genai.Client(api_key=key)
@@ -306,8 +468,9 @@ def polish_summary(script: dict, api_key: str | None = None) -> tuple[dict, str 
             response = client.models.generate_content(model=model, contents=prompt)
             text = str(getattr(response, "text", "") or "").strip()
             output_tokens = re.findall(r"\$[\d,]+(?:\.\d+)?", text)
-            if (text and output_tokens == price_tokens
-                    and script["primary_bias"].lower() in text.lower()):
+            if (text and all(token in output_tokens for token in required_tokens)
+                    and script["primary_bias"].lower() in text.lower()
+                    and not re.search(r"(?:Phase \d|Structural read|projected_high|projected_low|Weekly_1W|Swing_1_2D|selling_fading)", text, re.I)):
                 polished = deepcopy(script)
                 polished["script_summary"] = text
                 return polished, None

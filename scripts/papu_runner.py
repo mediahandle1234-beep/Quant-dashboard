@@ -23,7 +23,7 @@ from papu.audit_bridge import (
     qf_audit_advisory,
 )
 from papu.confluence_puzzle import synthesize
-from papu.discord_voice import dispatch_papu_brief
+from papu.discord_voice import dispatch_papu_brief, resolve_discord_webhook
 from papu.memory import PapuMemory, resolve_turso_settings
 from papu.quant_reader import read_quant_context
 from papu.self_trainer import run_if_due
@@ -126,7 +126,6 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         }
         existing_ids = {row["id"] for row in existing_calls}
         created_ids = []
-        created_scripts = []
         gemini_key = (os.environ.get("PAPU_GEMINI_API_KEY", "").strip()
                       or os.environ.get("GEMINI_API_KEY", "").strip())
         for script in scripts:
@@ -141,7 +140,6 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             call_id = memory.add_call(script)
             if call_id not in existing_ids:
                 created_ids.append(call_id)
-                created_scripts.append(script)
                 existing_ids.add(call_id)
             existing.add(key)
 
@@ -151,44 +149,19 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         ]
         dispatch_result = {"sent": False, "reason": "No Discord dispatch trigger"}
         intro_pending = memory.get_state("intro_sent") != "1"
-        opened_keys = {
-            (script["horizon_mode"], int(script["window_open_ms"]))
-            for script in created_scripts
-            if script["horizon_mode"] in ("WEEKLY_1W", "SWING_1_2D")
-        }
-        opened_ids = {
-            row["id"] for row in memory.calls(limit=500)
-            if (row["horizon_mode"], int(row["window_open_ms"])) in opened_keys
-            and row["id"] in created_ids
-        }
-        graded_ids = {row["id"] for row in graded}
-        call_rows = {row["id"]: row for row in memory.calls(limit=500)}
-        message_ids = opened_ids | graded_ids
-        if message_ids or intro_pending:
+        if created_ids or graded or intro_pending:
             trigger_parts = []
-            if opened_ids:
-                trigger_parts.append("new weekly/1–2 day script opened")
+            if created_ids:
+                trigger_parts.append("new 24-hour or intraday window opened")
             if invalidated_calls:
                 trigger_parts.append("active script invalidated")
             elif graded:
                 trigger_parts.append("closed window finished grading")
             if not trigger_parts:
                 trigger_parts.append("first introduction")
-            outcomes = {row["id"]: row for row in graded}
-            brief_scripts = []
-            for call_id in sorted(message_ids):
-                row = call_rows.get(call_id)
-                if not row:
-                    continue
-                script = {
-                    **row,
-                    "conflict_note": (row.get("confluence") or {}).get("conflict_note"),
-                }
-                if call_id in outcomes:
-                    script["outcome"] = outcomes[call_id]["outcome"]
-                brief_scripts.append(script)
             dispatch_result = dispatch_papu_brief(
-                memory, brief_scripts, trigger="; ".join(trigger_parts))
+                memory, scripts, trigger="; ".join(trigger_parts),
+                spot_price=getattr(getattr(snapshot, "spot", None), "last", None))
             if dispatch_result.get("sent"):
                 LOGGER.info("Papu Discord brief delivered (intro=%s)",
                             dispatch_result.get("intro_included", False))
@@ -222,6 +195,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             "papu_memory_backend": getattr(memory, "backend", "injected"),
             "qf_store_backend": getattr(qf_store, "backend", "injected"),
             "credential_source": credential_source,
+            "intro_sent_state": memory.get_state("intro_sent") or "0",
         }
         LOGGER.info("%s", json.dumps(result, sort_keys=True, default=str))
         return result
@@ -238,7 +212,13 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     try:
-        run_cycle()
+        webhook = resolve_discord_webhook()
+        print(f"Papu Discord webhook configured: {bool(webhook)}")
+        result = run_cycle()
+        dispatch = result.get("discord_dispatch") or {}
+        print(f"intro_sent state: {result.get('intro_sent_state') or '0'}")
+        print("Discord HTTP status / dispatch result: "
+              f"{dispatch.get('reason', 'completed')}")
     except Exception:
         LOGGER.exception("Papu cycle failed.")
         return 1
